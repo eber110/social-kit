@@ -36,13 +36,14 @@ final class ScheduledPost
     ?string $lastError = null,
     ?string $externalPostId = null,
     ?string $containerId = null,
+    ?DateTimeImmutable $publishAt = null,
   ): self {
     return new self(
       id: $this->id,
       network: $this->network,
       accountId: $this->accountId,
       payload: $this->payload,
-      publishAt: $this->publishAt,
+      publishAt: $publishAt ?? $this->publishAt,
       status: $status,
       attempts: $attempts ?? $this->attempts,
       lastError: $lastError,

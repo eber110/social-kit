@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Eber110\SocialKit\Providers;
 
+use DateTimeImmutable;
 use Eber110\SocialKit\Dto\ProviderCapabilities;
+use Eber110\SocialKit\Dto\PublishPayload;
+use Eber110\SocialKit\Dto\PublishResult;
 use Eber110\SocialKit\Dto\SocialMediaItem;
 use Eber110\SocialKit\Dto\SocialPost;
 use Eber110\SocialKit\Dto\SocialProfile;
@@ -30,6 +33,8 @@ final class YouTubeProvider extends AbstractProvider
   public function __construct(
     private readonly PsrHttpTransport $transport,
     private readonly ?string $apiKey = null,
+    private readonly ?string $clientId = null,
+    private readonly ?string $clientSecret = null,
   ) {
   }
 
@@ -40,23 +45,255 @@ final class YouTubeProvider extends AbstractProvider
 
   public function capabilities(): ProviderCapabilities
   {
-    $hasApiKey = $this->apiKey !== null && trim($this->apiKey) !== "";
+    $hasApiKey = $this->hasApiKey();
+    $hasOAuth = $this->clientId !== null && trim($this->clientId) !== "";
 
     return new ProviderCapabilities(
       canReadProfile: true,
       canReadFeed: true,
-      canReadFollowers: $hasApiKey,
+      canReadFollowers: $hasApiKey || $hasOAuth,
       canReadPublicWithoutAuth: true,
       canOEmbed: true,
-      notes: $hasApiKey
-        ? "Feed gratis vía RSS Atom y perfil completo con suscriptores vía YouTube Data API v3 (1 unidad por consulta)."
-        : "Modo gratuito sin API Key vía RSS Atom oficial de YouTube (hasta 15 videos recientes por channel_id).",
+      canPublishText: false,
+      canPublishVideo: true,
+      maxChars: 5000,
+      maxMedia: 1,
+      supportsNativeSchedule: true,
+      notes: "Lectura pública gratis vía RSS Atom, perfil con suscriptores vía API Key y subida Resumable Upload (Videos/Shorts) vía OAuth 2.0.",
     );
   }
 
   public function allowedDomains(): array
   {
-    return ["www.youtube.com", "www.googleapis.com"];
+    return ["www.youtube.com", "www.googleapis.com", "accounts.google.com", "oauth2.googleapis.com"];
+  }
+
+  public function getAuthorizationUrl(
+    string $redirectUri,
+    string $state,
+    array $scopes = [],
+    ?string $codeChallenge = null,
+  ): string {
+    if ($this->clientId === null || trim($this->clientId) === "") {
+      throw new SocialAuthException("Se requiere clientId de Google OAuth para autorizar YouTube.", $this->name());
+    }
+
+    $defaultScopes = [
+      "https://www.googleapis.com/auth/youtube.readonly",
+      "https://www.googleapis.com/auth/youtube.upload",
+    ];
+
+    $params = [
+      "client_id" => $this->clientId,
+      "redirect_uri" => $redirectUri,
+      "response_type" => "code",
+      "scope" => implode(" ", $scopes !== [] ? $scopes : $defaultScopes),
+      "state" => $state,
+      "access_type" => "offline",
+      "prompt" => "consent",
+    ];
+
+    if ($codeChallenge !== null && $codeChallenge !== "") {
+      $params["code_challenge"] = $codeChallenge;
+      $params["code_challenge_method"] = "S256";
+    }
+
+    return "https://accounts.google.com/o/oauth2/v2/auth?" . http_build_query($params, "", "&", PHP_QUERY_RFC3986);
+  }
+
+  public function exchangeAuthorizationCode(
+    string $code,
+    string $redirectUri,
+    ?string $codeVerifier = null,
+  ): SocialToken {
+    if ($this->clientId === null || $this->clientSecret === null) {
+      throw new SocialAuthException("Se requieren clientId y clientSecret para intercambiar el código de YouTube.", $this->name());
+    }
+
+    $data = $this->transport->postForm(
+      "https://oauth2.googleapis.com/token",
+      [
+        "code" => $code,
+        "client_id" => $this->clientId,
+        "client_secret" => $this->clientSecret,
+        "redirect_uri" => $redirectUri,
+        "grant_type" => "authorization_code",
+        "code_verifier" => $codeVerifier,
+      ],
+      [],
+      ["oauth2.googleapis.com"],
+      $this->name(),
+    );
+
+    return $this->mapOAuthToken($data);
+  }
+
+  public function refreshToken(SocialToken $token): SocialToken
+  {
+    if ($this->clientId === null || $this->clientSecret === null) {
+      throw new SocialAuthException("Se requieren clientId y clientSecret para refrescar el token de YouTube.", $this->name());
+    }
+
+    if ($token->refreshToken === null || trim($token->refreshToken) === "") {
+      throw new SocialAuthException("El token de YouTube no contiene refreshToken.", $this->name());
+    }
+
+    $data = $this->transport->postForm(
+      "https://oauth2.googleapis.com/token",
+      [
+        "client_id" => $this->clientId,
+        "client_secret" => $this->clientSecret,
+        "refresh_token" => $token->refreshToken,
+        "grant_type" => "refresh_token",
+      ],
+      [],
+      ["oauth2.googleapis.com"],
+      $this->name(),
+    );
+
+    return $this->mapOAuthToken($data, $token->refreshToken);
+  }
+
+  public function revokeToken(SocialToken $token): void
+  {
+    $this->transport->postForm(
+      "https://oauth2.googleapis.com/revoke",
+      ["token" => $token->accessToken],
+      [],
+      ["oauth2.googleapis.com"],
+      $this->name(),
+    );
+  }
+
+  /**
+   * Inicia una subida resumible de video o Short en YouTube Data API v3 (`videos.insert`).
+   *
+   * Si se pasan bytes en `$payload->extraOptions["videoBytes"]`, completa el envío `PUT` inmediatamente;
+   * en caso contrario retorna `STATUS_PENDING_PROCESSING` con la URL de sesión resumible en `containerId`.
+   */
+  public function publish(PublishPayload $payload, SocialToken $token): PublishResult
+  {
+    $title = trim((string) ($payload->title ?? ""));
+    if ($title === "") {
+      $firstLine = strtok($payload->text, "\n");
+      $title = is_string($firstLine) && trim($firstLine) !== "" ? substr(trim($firstLine), 0, 100) : "Video sin título";
+    }
+
+    $privacyStatus = in_array($payload->visibility, ["public", "private", "unlisted"], true)
+      ? $payload->visibility
+      : "private";
+
+    $status = ["privacyStatus" => $privacyStatus];
+    if ($payload->scheduledAt !== null) {
+      // YouTube exige privacyStatus=private al programar con publishAt.
+      $status["privacyStatus"] = "private";
+      $status["publishAt"] = $payload->scheduledAt->format(DateTimeImmutable::ATOM);
+    }
+
+    $metadata = [
+      "snippet" => [
+        "title" => $title,
+        "description" => $payload->text,
+        "categoryId" => (string) ($payload->extraOptions["categoryId"] ?? "22"),
+      ],
+      "status" => $status,
+    ];
+
+    if (isset($payload->extraOptions["tags"]) && is_array($payload->extraOptions["tags"])) {
+      $metadata["snippet"]["tags"] = array_values(array_map("strval", $payload->extraOptions["tags"]));
+    }
+
+    $mimeType = (string) ($payload->extraOptions["mimeType"] ?? "video/mp4");
+    $videoBytes = isset($payload->extraOptions["videoBytes"]) && is_string($payload->extraOptions["videoBytes"])
+      ? $payload->extraOptions["videoBytes"]
+      : null;
+
+    $initHeaders = [
+      "Authorization" => "Bearer " . $token->accessToken,
+      "Content-Type" => "application/json; charset=UTF-8",
+      "X-Upload-Content-Type" => $mimeType,
+    ];
+
+    if ($videoBytes !== null) {
+      $initHeaders["X-Upload-Content-Length"] = (string) strlen($videoBytes);
+    }
+
+    $jsonMeta = json_encode($metadata, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if ($jsonMeta === false) {
+      throw new SocialException("No se pudieron serializar los metadatos del video de YouTube.", $this->name());
+    }
+
+    $initResponse = $this->transport->send(
+      "POST",
+      "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+      $initHeaders,
+      $jsonMeta,
+      ["www.googleapis.com"],
+      $this->name(),
+    );
+
+    $uploadSessionUrl = trim($initResponse->getHeaderLine("Location"));
+    if ($uploadSessionUrl === "") {
+      throw new SocialException("YouTube no devolvió la cabecera Location para la subida resumible.", $this->name());
+    }
+
+    if ($videoBytes === null) {
+      return new PublishResult(
+        network: $this->name(),
+        status: PublishResult::STATUS_PENDING_PROCESSING,
+        containerId: $uploadSessionUrl,
+        raw: ["uploadUrl" => $uploadSessionUrl],
+      );
+    }
+
+    $uploadResponse = $this->transport->send(
+      "PUT",
+      $uploadSessionUrl,
+      [
+        "Authorization" => "Bearer " . $token->accessToken,
+        "Content-Type" => $mimeType,
+        "Accept" => "application/json",
+      ],
+      $videoBytes,
+      ["www.googleapis.com"],
+      $this->name(),
+    );
+
+    $decoded = json_decode((string) $uploadResponse->getBody(), true);
+    $videoId = is_array($decoded) && isset($decoded["id"]) ? (string) $decoded["id"] : null;
+
+    return new PublishResult(
+      network: $this->name(),
+      status: $payload->scheduledAt !== null ? PublishResult::STATUS_SCHEDULED : PublishResult::STATUS_PUBLISHED,
+      externalPostId: $videoId,
+      permalink: $videoId !== null ? ("https://www.youtube.com/watch?v=" . rawurlencode($videoId)) : null,
+      raw: is_array($decoded) ? $decoded : [],
+    );
+  }
+
+  /**
+   * @param array<string, mixed> $data
+   */
+  private function mapOAuthToken(array $data, ?string $fallbackRefresh = null): SocialToken
+  {
+    $accessToken = (string) ($data["access_token"] ?? "");
+    if ($accessToken === "") {
+      throw new SocialAuthException("Google OAuth no devolvió un access_token válido para YouTube.", $this->name());
+    }
+
+    $expiresIn = isset($data["expires_in"]) ? (int) $data["expires_in"] : 0;
+    $expiresAt = $expiresIn > 0 ? (new DateTimeImmutable())->modify("+{$expiresIn} seconds") : null;
+    $scopes = isset($data["scope"]) && is_string($data["scope"])
+      ? array_values(array_filter(explode(" ", trim($data["scope"]))))
+      : [];
+
+    return new SocialToken(
+      network: $this->name(),
+      accessToken: $accessToken,
+      refreshToken: isset($data["refresh_token"]) ? (string) $data["refresh_token"] : $fallbackRefresh,
+      expiresAt: $expiresAt,
+      scopes: $scopes,
+    );
   }
 
   public function getProfile(string $target, ?SocialToken $token = null): SocialProfile

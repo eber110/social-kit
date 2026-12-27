@@ -23,6 +23,7 @@ use Eber110\SocialKit\Exceptions\SocialAuthException;
 use Eber110\SocialKit\Exceptions\SocialCapabilityException;
 use Eber110\SocialKit\Http\PsrHttpTransport;
 use Eber110\SocialKit\Planner\ContentValidator;
+use Eber110\SocialKit\Planner\PublishPlanner;
 use Eber110\SocialKit\Security\CostGuard;
 use Eber110\SocialKit\Security\DefaultUrlGuard;
 use Eber110\SocialKit\Security\OAuthPkceHelper;
@@ -46,7 +47,7 @@ use Throwable;
  */
 final class SocialClient
 {
-  public const VERSION = "0.1.0";
+  public const VERSION = "0.2.0";
 
   /** @var array<string, SocialProviderInterface> */
   private array $providers = [];
@@ -387,6 +388,25 @@ final class SocialClient
     $token = $this->resolveValidToken($provider, $accountId);
 
     return $provider->publish($payload, $token);
+  }
+
+  /**
+   * Consulta el estado de una publicación o contenedor asíncrono (ej. Instagram Reels, Threads Video).
+   */
+  public function checkPublishStatus(string $network, string $accountId, string $containerId): PublishResult
+  {
+    $provider = $this->provider($network);
+    $token = $this->resolveValidToken($provider, $accountId);
+
+    return $provider->checkPublishStatus($containerId, $token);
+  }
+
+  /**
+   * Obtiene una instancia del planificador de publicaciones acoplado a este cliente.
+   */
+  public function planner(int $maxAttempts = 3, int $baseBackoffSeconds = 60): PublishPlanner
+  {
+    return new PublishPlanner($this, $maxAttempts, $baseBackoffSeconds);
   }
 
   /**

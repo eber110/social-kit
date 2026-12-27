@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Eber110\SocialKit\Providers;
 
+use DateTimeImmutable;
 use Eber110\SocialKit\Dto\ProviderCapabilities;
+use Eber110\SocialKit\Dto\PublishPayload;
+use Eber110\SocialKit\Dto\PublishResult;
 use Eber110\SocialKit\Dto\SocialMediaItem;
 use Eber110\SocialKit\Dto\SocialPost;
 use Eber110\SocialKit\Dto\SocialProfile;
 use Eber110\SocialKit\Dto\SocialToken;
+use Eber110\SocialKit\Exceptions\SocialAuthException;
 use Eber110\SocialKit\Exceptions\SocialException;
 use Eber110\SocialKit\Http\PsrHttpTransport;
 use Eber110\SocialKit\Support\SafeXmlParser;
@@ -25,6 +29,8 @@ final class MastodonProvider extends AbstractProvider
   public function __construct(
     private readonly PsrHttpTransport $transport,
     private readonly string $defaultInstance = "mastodon.social",
+    private readonly ?string $clientId = null,
+    private readonly ?string $clientSecret = null,
   ) {
   }
 
@@ -41,10 +47,206 @@ final class MastodonProvider extends AbstractProvider
       canReadFollowers: true,
       canReadPublicWithoutAuth: true,
       canOEmbed: false,
+      canPublishText: true,
+      canPublishImage: true,
+      canPublishVideo: true,
+      canPublishCarousel: true,
       maxChars: 500,
       maxMedia: 4,
-      notes: "Lectura pública federada sin App Review. Dominio de instancia validado contra SSRF.",
+      supportsNativeSchedule: true,
+      notes: "Lectura pública federada, registro dinámico de app OAuth 2.0 y publicación directa/programada con Idempotency-Key.",
     );
+  }
+
+  /**
+   * Registra dinámicamente una aplicación OAuth 2.0 en cualquier instancia Mastodon validada contra SSRF.
+   *
+   * @param list<string> $scopes
+   * @return array{clientId: string, clientSecret: string, instance: string, raw: array<string, mixed>}
+   */
+  public function registerApplication(
+    string $instance,
+    string $appName,
+    string $redirectUri,
+    array $scopes = ["read", "write"],
+    ?string $website = null,
+  ): array {
+    $host = strtolower(trim($instance));
+    if ($host === "") {
+      throw new SocialException("El dominio de instancia Mastodon no puede estar vacío.", $this->name());
+    }
+
+    $data = $this->transport->postForm(
+      "https://{$host}/api/v1/apps",
+      [
+        "client_name" => $appName,
+        "redirect_uris" => $redirectUri,
+        "scopes" => implode(" ", $scopes),
+        "website" => $website,
+      ],
+      [],
+      [],
+      $this->name(),
+    );
+
+    $clientId = (string) ($data["client_id"] ?? "");
+    $clientSecret = (string) ($data["client_secret"] ?? "");
+    if ($clientId === "" || $clientSecret === "") {
+      throw new SocialException("La instancia Mastodon no devolvió credenciales OAuth válidas.", $this->name());
+    }
+
+    return [
+      "clientId" => $clientId,
+      "clientSecret" => $clientSecret,
+      "instance" => $host,
+      "raw" => $data,
+    ];
+  }
+
+  public function getAuthorizationUrl(
+    string $redirectUri,
+    string $state,
+    array $scopes = [],
+    ?string $codeChallenge = null,
+  ): string {
+    if ($this->clientId === null || trim($this->clientId) === "") {
+      throw new SocialAuthException("Se requiere clientId para generar la URL OAuth de Mastodon.", $this->name());
+    }
+
+    $instance = strtolower(trim($this->defaultInstance));
+    $params = [
+      "response_type" => "code",
+      "client_id" => $this->clientId,
+      "redirect_uri" => $redirectUri,
+      "scope" => implode(" ", $scopes !== [] ? $scopes : ["read", "write"]),
+      "state" => $state,
+    ];
+
+    if ($codeChallenge !== null && $codeChallenge !== "") {
+      $params["code_challenge"] = $codeChallenge;
+      $params["code_challenge_method"] = "S256";
+    }
+
+    return "https://{$instance}/oauth/authorize?" . http_build_query($params, "", "&", PHP_QUERY_RFC3986);
+  }
+
+  public function exchangeAuthorizationCode(
+    string $code,
+    string $redirectUri,
+    ?string $codeVerifier = null,
+  ): SocialToken {
+    if ($this->clientId === null || $this->clientSecret === null) {
+      throw new SocialAuthException("Se requieren clientId y clientSecret para intercambiar el código en Mastodon.", $this->name());
+    }
+
+    $instance = strtolower(trim($this->defaultInstance));
+    $data = $this->transport->postForm(
+      "https://{$instance}/oauth/token",
+      [
+        "grant_type" => "authorization_code",
+        "code" => $code,
+        "client_id" => $this->clientId,
+        "client_secret" => $this->clientSecret,
+        "redirect_uri" => $redirectUri,
+        "code_verifier" => $codeVerifier,
+      ],
+      [],
+      [],
+      $this->name(),
+    );
+
+    $accessToken = (string) ($data["access_token"] ?? "");
+    if ($accessToken === "") {
+      throw new SocialAuthException("Mastodon no devolvió un access_token válido.", $this->name());
+    }
+
+    $scopeList = isset($data["scope"]) && is_string($data["scope"])
+      ? array_values(array_filter(explode(" ", trim($data["scope"]))))
+      : [];
+
+    return new SocialToken(
+      network: $this->name(),
+      accessToken: $accessToken,
+      scopes: $scopeList,
+      meta: ["instance" => $instance],
+    );
+  }
+
+  public function revokeToken(SocialToken $token): void
+  {
+    if ($this->clientId === null || $this->clientSecret === null) {
+      throw new SocialAuthException("Se requieren clientId y clientSecret para revocar el token en Mastodon.", $this->name());
+    }
+
+    $instance = $this->resolveTokenInstance($token);
+    $this->transport->postForm(
+      "https://{$instance}/oauth/revoke",
+      [
+        "client_id" => $this->clientId,
+        "client_secret" => $this->clientSecret,
+        "token" => $token->accessToken,
+      ],
+      [],
+      [],
+      $this->name(),
+    );
+  }
+
+  public function publish(PublishPayload $payload, SocialToken $token): PublishResult
+  {
+    $instance = $this->resolveTokenInstance($token);
+    $body = [
+      "status" => $payload->text,
+      "visibility" => in_array($payload->visibility, ["public", "unlisted", "private", "direct"], true)
+        ? $payload->visibility
+        : "public",
+    ];
+
+    if ($payload->scheduledAt !== null) {
+      $body["scheduled_at"] = $payload->scheduledAt->format(DateTimeImmutable::ATOM);
+    }
+
+    if (isset($payload->extraOptions["mediaIds"]) && is_array($payload->extraOptions["mediaIds"])) {
+      $body["media_ids"] = array_values(array_map("strval", $payload->extraOptions["mediaIds"]));
+    }
+
+    if (isset($payload->extraOptions["spoilerText"]) && is_string($payload->extraOptions["spoilerText"])) {
+      $body["spoiler_text"] = $payload->extraOptions["spoilerText"];
+    }
+
+    $idempotencyKey = isset($payload->extraOptions["idempotencyKey"]) && is_string($payload->extraOptions["idempotencyKey"])
+      ? $payload->extraOptions["idempotencyKey"]
+      : hash("sha256", $instance . "|" . $payload->text . "|" . ($payload->scheduledAt?->format(DateTimeImmutable::ATOM) ?? "now"));
+
+    $data = $this->transport->postJson(
+      "https://{$instance}/api/v1/statuses",
+      $body,
+      [
+        "Authorization" => "Bearer " . $token->accessToken,
+        "Idempotency-Key" => $idempotencyKey,
+      ],
+      [],
+      $this->name(),
+    );
+
+    $isScheduled = $payload->scheduledAt !== null && isset($data["scheduled_at"]);
+
+    return new PublishResult(
+      network: $this->name(),
+      status: $isScheduled ? PublishResult::STATUS_SCHEDULED : PublishResult::STATUS_PUBLISHED,
+      externalPostId: isset($data["id"]) ? (string) $data["id"] : null,
+      permalink: isset($data["url"]) ? (string) $data["url"] : null,
+      raw: $data,
+    );
+  }
+
+  private function resolveTokenInstance(SocialToken $token): string
+  {
+    $instance = isset($token->meta["instance"]) && is_string($token->meta["instance"]) && trim($token->meta["instance"]) !== ""
+      ? trim($token->meta["instance"])
+      : $this->defaultInstance;
+
+    return strtolower($instance);
   }
 
   public function getProfile(string $target, ?SocialToken $token = null): SocialProfile

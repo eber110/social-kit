@@ -9,7 +9,7 @@ Librería PHP 8.1+ **agnóstica de framework** y 100% compatible con estándares
 
 Diseñada para cubrir dos enfoques desde un mismo núcleo:
 1. **Enfoque público (tiendas, marketplaces y portfolios):** mostrar perfiles, seguidores, feeds normalizados, oEmbed oficiales y muros combinados con caché *stale-on-error* y sin depender de App Reviews en redes abiertas.
-2. **Enfoque personal y de equipo (publicación y automatización):** conectar cuentas propias mediante OAuth 2.0 + PKCE o tokens cifrados para validar, programar y publicar contenido desde aplicaciones PHP, CLI o agentes de IA.
+2. **Enfoque personal y de equipo (publicación y automatización):** conectar cuentas propias mediante OAuth 2.0 + PKCE o tokens cifrados para validar, programar (`PublishPlanner`) y publicar contenido desde aplicaciones PHP, CLI o agentes de IA.
 
 ## Estándares PSR soportados
 
@@ -24,17 +24,23 @@ Diseñada para cubrir dos enfoques desde un mismo núcleo:
 | **PSR-3** | `Psr\Log\LoggerInterface` | Registro estructurado sin exponer tokens ni secretos |
 | **PSR-20** | `Psr\Clock\ClockInterface` | Control determinista de expiración de tokens y programación |
 
-## Proveedores disponibles en `v0.1.0` (Bloque 1 — Enfoque Público)
+## Matriz de proveedores disponibles en `v0.2.0`
 
-| Proveedor | Clase | Perfil | Feed | Seguidores | Sin App Review |
-|---|---|---|---|---|---|
-| **Bluesky** | `BlueskyProvider` | Sí | Sí | Sí | Sí (API pública + App Password) |
-| **Mastodon** | `MastodonProvider` | Sí | Sí | Sí | Sí (federado con protección SSRF) |
-| **YouTube** | `YouTubeProvider` | Sí | Sí (RSS gratis) | Con API Key opcional | Sí |
-| **RSS / Atom** | `RssFeedProvider` | Sí | Sí | — | Sí (Medium, Substack, WordPress, Dev.to, Hashnode; anti-XXE) |
-| **oEmbed** | `OEmbedProvider` | — | Tarjeta HTML oficial | — | Sí (YouTube, TikTok, X, Bluesky, Vimeo; Instagram con Meta Token) |
-| **GitHub** | `GitHubProvider` | Sí | Sí (repos recientes) | Sí | Sí (público o token opcional) |
-| **Twitch** | `TwitchProvider` | Sí | Sí (VODs) | Sí | Sí (`Client-Id` + App Access Token) |
+| Proveedor | Clase | Perfil / Feed | Publicación | Notas clave |
+|---|---|---|---|---|
+| **Bluesky** | `BlueskyProvider` | Público sin auth | Sí (`createRecord`, `uploadBlob`, facets UTF-8) | Sin App Review; App Password + `refreshSession` |
+| **Mastodon** | `MastodonProvider` | Público federado | Sí (`statuses`, `scheduled_at`, `Idempotency-Key`) | Registro dinámico `/api/v1/apps` + protección SSRF |
+| **YouTube** | `YouTubeProvider` | RSS gratis + API Key | Sí (Resumable Upload `videos.insert` Videos/Shorts) | OAuth 2.0 + programación nativa (`publishAt`) |
+| **RSS / Atom** | `RssFeedProvider` | RSS 2.0 / Atom 1.0 | — | Medium, Substack, WordPress, Dev.to, Hashnode (anti-XXE) |
+| **oEmbed** | `OEmbedProvider` | Tarjeta HTML oficial | — | YouTube, TikTok, X, Bluesky, Vimeo, Instagram (con Meta Token) |
+| **GitHub** | `GitHubProvider` | Público / Bearer | — | Perfiles y repositorios actualizados |
+| **Twitch** | `TwitchProvider` | Helix API | — | Perfiles, seguidores, VODs y `requestAppAccessToken()` |
+| **Instagram** | `InstagramProvider` | OAuth (Instagram Login) | Sí (2 pasos: Container → Poll → Publish; Reels/Carrusel) | Cuentas Business/Creator sin exigir Facebook Page |
+| **Threads** | `ThreadsProvider` | OAuth + Insights | Sí (texto ≤500 chars, imagen, video, carrusel en 2 pasos) | Intercambio automático a token long-lived 60d |
+| **Facebook Pages** | `FacebookPageProvider` | OAuth (`listManagedPages`) | Sí (Pages only: feed, foto, video, programación nativa) | Rechaza perfiles personales y Facebook Groups |
+| **LinkedIn** | `LinkedInProvider` | OIDC + Org Posts | Sí (`/rest/posts` self-serve `w_member_social`) | Lectura de feed restringida a organizaciones por LinkedIn |
+| **Telegram** | `TelegramProvider` | `getChat` + miembros | Sí (`sendMessage`, `sendPhoto`, `sendVideo`, `sendMediaGroup`) | Bot API oficial sin App Review |
+| **Discord** | `DiscordProvider` | Guilds (Bot API v10) | Sí (Webhooks con embeds ricos y Bot channels) | Sin fricción para comunidades y avisos |
 
 ## Instalación
 
@@ -42,7 +48,7 @@ Diseñada para cubrir dos enfoques desde un mismo núcleo:
 composer require eber110/social-kit
 ```
 
-## Uso rápido (Enfoque Público — Perfiles, Feeds, oEmbed y Muro Combinado)
+## Uso rápido — Enfoque Público (Perfiles, Feeds, oEmbed y Muro Combinado)
 
 ```php
 <?php
@@ -54,7 +60,6 @@ use Eber110\SocialKit\Providers\GitHubProvider;
 use Eber110\SocialKit\Providers\MastodonProvider;
 use Eber110\SocialKit\Providers\OEmbedProvider;
 use Eber110\SocialKit\Providers\RssFeedProvider;
-use Eber110\SocialKit\Providers\TwitchProvider;
 use Eber110\SocialKit\Providers\YouTubeProvider;
 use Eber110\SocialKit\SocialClient;
 
@@ -74,33 +79,65 @@ $social
   ->registerProvider(new MastodonProvider($transport))
   ->registerProvider(new YouTubeProvider($transport, apiKey: $_ENV["YOUTUBE_API_KEY"] ?? null))
   ->registerProvider(new RssFeedProvider($transport))
-  ->registerProvider(new GitHubProvider($transport, defaultToken: $_ENV["GITHUB_TOKEN"] ?? null))
-  ->registerProvider(new TwitchProvider(
-    transport: $transport,
-    clientId: $_ENV["TWITCH_CLIENT_ID"] ?? "",
-    appAccessToken: $_ENV["TWITCH_APP_TOKEN"] ?? null,
-  ))
+  ->registerProvider(new GitHubProvider($transport))
   ->registerOEmbedResolver(new OEmbedProvider($transport));
 
-// 1. Perfil y métricas (con caché PSR-16 y fallback stale-on-error)
 $perfil = $social->profile("bluesky", "eber.bsky.social", ttl: 3600);
-echo $perfil->displayName . " (" . $perfil->followersCount . " seguidores)";
+$videos = $social->feed("youtube", "UC_x5XG1OV2P6uZZ5FSM9Ttw", limit: 6);
+$embed  = $social->oembed("https://youtu.be/dQw4w9WgXcQ", ttl: 86400);
 
-// 2. Feed individual (YouTube RSS gratis sin API Key usando channel_id)
-$videos = $social->feed("youtube", "UC_x5XG1OV2P6uZZ5FSM9Ttw", limit: 6, ttl: 1800);
-
-// 3. Tarjeta oficial oEmbed (YouTube, TikTok, X, Bluesky, Vimeo)
-$embed = $social->oembed("https://youtu.be/dQw4w9WgXcQ", ttl: 86400);
-echo $embed->html;
-
-// 4. Muro combinado cronológico con aislamiento de fallos por fuente
 $muro = $social->aggregateFeed([
   ["network" => "bluesky", "handle" => "eber.bsky.social", "limit" => 4],
   ["network" => "youtube", "target" => "UC_x5XG1OV2P6uZZ5FSM9Ttw", "limit" => 4],
-  ["network" => "mastodon", "handle" => "eber@fosstodon.org", "limit" => 4],
   ["network" => "rss", "url" => "https://blog.ejemplo.com/feed.xml", "limit" => 4],
-  ["network" => "github", "handle" => "eber110", "limit" => 4],
 ], limit: 12);
+```
+
+## Uso rápido — Enfoque Personal/Equipo (OAuth, Publicación y Planificador)
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use DateTimeImmutable;
+use Eber110\SocialKit\Dto\PublishPayload;
+use Eber110\SocialKit\Dto\SocialMediaItem;
+use Eber110\SocialKit\Providers\InstagramProvider;
+use Eber110\SocialKit\Providers\ThreadsProvider;
+
+$social
+  ->registerProvider(new InstagramProvider($transport, appId: $_ENV["IG_APP_ID"], appSecret: $_ENV["IG_APP_SECRET"]))
+  ->registerProvider(new ThreadsProvider($transport, appId: $_ENV["TH_APP_ID"], appSecret: $_ENV["TH_APP_SECRET"]));
+
+// 1. Flujo OAuth 2.0 con state anti-CSRF y PKCE S256
+$auth = $social->authUrl("threads", redirectUri: "https://miapp.cl/social/callback");
+// ... tras el callback:
+$token = $social->connectCallback(
+  network: "threads",
+  accountId: "team-threads",
+  code: $_GET["code"],
+  redirectUri: "https://miapp.cl/social/callback",
+  codeVerifier: $auth["codeVerifier"],
+  expectedState: $auth["state"],
+  receivedState: $_GET["state"],
+);
+
+// 2. Publicación directa con validación previa y auto-refresh de token
+$payload = new PublishPayload(
+  text: "Lanzamos SocialKit v0.2.0 con planificador y OAuth 2.0!",
+  media: [SocialMediaItem::image("https://miapp.cl/lanzamiento.jpg", altText: "Portada")],
+);
+
+$resultado = $social->publish("threads", "team-threads", $payload);
+
+// 3. Planificador (cola programada, backoff exponencial y polling asíncrono)
+$planner = $social->planner(maxAttempts: 3, baseBackoffSeconds: 60);
+$job = $planner->schedule("instagram", "team-ig", $payload, new DateTimeImmutable("+2 hours"));
+
+// Desde un cron o worker:
+$resumen = $planner->processDue();
+$estado  = $planner->pollPending($job->id);
 ```
 
 ## Seguridad integrada por defecto
@@ -114,7 +151,7 @@ $muro = $social->aggregateFeed([
 - [x] **Fase 0:** Base del paquete Composer PSR, pruebas PHPUnit y CI en GitHub Actions (PHP 8.1–8.4).
 - [x] **Fase 1 (Núcleo PSR):** Contratos, DTOs inmutables, PKCE/state, caché *stale-on-error*, `UrlGuard` anti-SSRF, `CostGuard`, `ContentValidator` y fachada `SocialClient`.
 - [x] **Bloque 1 (`v0.1.0` — Enfoque Público sin App Review):** YouTube (RSS + API Key), Bluesky, Mastodon, RSS/Atom universal, oEmbed oficial, GitHub, Twitch y `aggregateFeed()`.
-- [ ] **Bloque 2A (`v0.2.0` — OAuth, Publicador y Planificador):** Instagram (Instagram Login), Threads, Facebook Pages, YouTube uploads, Bluesky, Mastodon, LinkedIn, Telegram, Discord y `PublishPlanner`.
+- [x] **Bloque 2A (`v0.2.0` — OAuth, Publicador y Planificador):** `PublishPlanner`, Instagram (Instagram Login), Threads, Facebook Pages, YouTube uploads, Bluesky, Mastodon, LinkedIn, Telegram y Discord.
 - [ ] **Bloque 2B (`v1.0.0` — Redes Comerciales Extendidas):** Pinterest v5, TikTok (Inbox Draft + Direct Post), X API v2 (Pay-Per-Use con `CostGuard`), Tumblr, Reddit, Dribbble, Vimeo y puente opcional a agregadores.
 
 ## Pruebas locales

@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Eber110\SocialKit\Providers;
 
+use DateTimeImmutable;
 use Eber110\SocialKit\Dto\ProviderCapabilities;
+use Eber110\SocialKit\Dto\PublishPayload;
+use Eber110\SocialKit\Dto\PublishResult;
 use Eber110\SocialKit\Dto\SocialMediaItem;
 use Eber110\SocialKit\Dto\SocialPost;
 use Eber110\SocialKit\Dto\SocialProfile;
 use Eber110\SocialKit\Dto\SocialToken;
+use Eber110\SocialKit\Exceptions\SocialAuthException;
 use Eber110\SocialKit\Exceptions\SocialException;
 use Eber110\SocialKit\Http\PsrHttpTransport;
 use Eber110\SocialKit\Support\SafeXmlParser;
@@ -43,9 +47,12 @@ final class BlueskyProvider extends AbstractProvider
       canReadFollowers: true,
       canReadPublicWithoutAuth: true,
       canOEmbed: true,
+      canPublishText: true,
+      canPublishImage: true,
+      canPublishCarousel: true,
       maxChars: 300,
       maxMedia: 4,
-      notes: "Lectura pública sin autenticación vía AT Protocol (public.api.bsky.app). Autenticación con App Password soportada vía createSession().",
+      notes: "Lectura pública sin auth vía AT Protocol y publicación con App Password (facets UTF-8, enlaces e imágenes vía uploadBlob).",
     );
   }
 
@@ -167,6 +174,214 @@ final class BlueskyProvider extends AbstractProvider
         "pds" => $origin,
       ],
     );
+  }
+
+  public function refreshToken(SocialToken $token): SocialToken
+  {
+    if ($token->refreshToken === null || trim($token->refreshToken) === "") {
+      throw new SocialAuthException("El token de Bluesky no contiene refreshJwt.", $this->name());
+    }
+
+    $pdsOrigin = $this->resolvePdsOrigin($token);
+    $allowedDomains = $pdsOrigin === self::DEFAULT_PDS_ORIGIN ? ["bsky.social"] : [];
+
+    $data = $this->transport->postJson(
+      $pdsOrigin . "/xrpc/com.atproto.server.refreshSession",
+      [],
+      ["Authorization" => "Bearer " . $token->refreshToken],
+      $allowedDomains,
+      $this->name(),
+    );
+
+    $accessJwt = (string) ($data["accessJwt"] ?? "");
+    if ($accessJwt === "") {
+      throw new SocialAuthException("Bluesky no devolvió un accessJwt al refrescar la sesión.", $this->name());
+    }
+
+    return new SocialToken(
+      network: $this->name(),
+      accessToken: $accessJwt,
+      refreshToken: isset($data["refreshJwt"]) ? (string) $data["refreshJwt"] : $token->refreshToken,
+      externalAccountId: isset($data["did"]) ? (string) $data["did"] : $token->externalAccountId,
+      accountHandle: isset($data["handle"]) ? (string) $data["handle"] : $token->accountHandle,
+      meta: array_merge($token->meta, ["pds" => $pdsOrigin]),
+    );
+  }
+
+  /**
+   * Publica un post en Bluesky (`app.bsky.feed.post`) generando facets UTF-8 para enlaces y hashtags.
+   *
+   * Para imágenes binarias, puede enviar `$payload->extraOptions["mediaBlobs"]` con entradas
+   * `["bytes" => string, "mimeType" => "image/jpeg", "alt" => "..."]` que se suben vía `uploadBlob`.
+   */
+  public function publish(PublishPayload $payload, SocialToken $token): PublishResult
+  {
+    $repo = trim((string) ($token->externalAccountId ?? $token->accountHandle ?? ""));
+    if ($repo === "") {
+      throw new SocialAuthException(
+        "El SocialToken de Bluesky debe incluir externalAccountId (DID) o accountHandle para publicar.",
+        $this->name(),
+      );
+    }
+
+    $pdsOrigin = $this->resolvePdsOrigin($token);
+    $allowedDomains = $pdsOrigin === self::DEFAULT_PDS_ORIGIN ? ["bsky.social"] : [];
+    $headers = ["Authorization" => "Bearer " . $token->accessToken];
+
+    $record = [
+      '$type' => "app.bsky.feed.post",
+      "text" => $payload->text,
+      "createdAt" => (new DateTimeImmutable())->format("Y-m-d\\TH:i:s\\Z"),
+    ];
+
+    $facets = $this->extractUtf8Facets($payload->text);
+    if ($facets !== []) {
+      $record["facets"] = $facets;
+    }
+
+    $embed = $this->buildPublishEmbed($payload, $pdsOrigin, $headers, $allowedDomains);
+    if ($embed !== null) {
+      $record["embed"] = $embed;
+    }
+
+    $data = $this->transport->postJson(
+      $pdsOrigin . "/xrpc/com.atproto.repo.createRecord",
+      [
+        "repo" => $repo,
+        "collection" => "app.bsky.feed.post",
+        "record" => $record,
+      ],
+      $headers,
+      $allowedDomains,
+      $this->name(),
+    );
+
+    $uri = (string) ($data["uri"] ?? "");
+    $cid = (string) ($data["cid"] ?? "");
+    $rkey = $this->extractRkeyFromUri($uri);
+    $handle = (string) ($token->accountHandle ?? $repo);
+    $permalink = ($handle !== "" && $rkey !== null)
+      ? "https://bsky.app/profile/" . rawurlencode($handle) . "/post/" . rawurlencode($rkey)
+      : null;
+
+    return new PublishResult(
+      network: $this->name(),
+      status: PublishResult::STATUS_PUBLISHED,
+      externalPostId: $uri !== "" ? $uri : ($cid !== "" ? $cid : null),
+      permalink: $permalink,
+      raw: $data,
+    );
+  }
+
+  /**
+   * Detecta enlaces HTTPS y hashtags generando índices de bytes UTF-8 válidos para AT Protocol.
+   *
+   * @return list<array<string, mixed>>
+   */
+  public function extractUtf8Facets(string $text): array
+  {
+    $facets = [];
+
+    if (preg_match_all('/https?:\/\/[^\s<>()]+/u', $text, $urlMatches, PREG_OFFSET_CAPTURE) > 0) {
+      foreach ($urlMatches[0] as [$matchedUrl, $byteStart]) {
+        $cleanUrl = rtrim($matchedUrl, ".,;:!?)");
+        $facets[] = [
+          "index" => [
+            "byteStart" => (int) $byteStart,
+            "byteEnd" => (int) $byteStart + strlen($cleanUrl),
+          ],
+          "features" => [[
+            '$type' => "app.bsky.richtext.facet#link",
+            "uri" => $cleanUrl,
+          ]],
+        ];
+      }
+    }
+
+    if (preg_match_all('/(?:^|[\s])(#[\p{L}\p{N}_]+)/u', $text, $tagMatches, PREG_OFFSET_CAPTURE) > 0) {
+      foreach ($tagMatches[1] as [$matchedTag, $byteStart]) {
+        $tagName = ltrim($matchedTag, "#");
+        $facets[] = [
+          "index" => [
+            "byteStart" => (int) $byteStart,
+            "byteEnd" => (int) $byteStart + strlen($matchedTag),
+          ],
+          "features" => [[
+            '$type' => "app.bsky.richtext.facet#tag",
+            "tag" => $tagName,
+          ]],
+        ];
+      }
+    }
+
+    return $facets;
+  }
+
+  /**
+   * @param array<string, string> $headers
+   * @param list<string> $allowedDomains
+   * @return array<string, mixed>|null
+   */
+  private function buildPublishEmbed(
+    PublishPayload $payload,
+    string $pdsOrigin,
+    array $headers,
+    array $allowedDomains,
+  ): ?array {
+    $mediaBlobs = $payload->extraOptions["mediaBlobs"] ?? null;
+    if (is_array($mediaBlobs) && $mediaBlobs !== []) {
+      $uploadedImages = [];
+      foreach (array_slice($mediaBlobs, 0, 4) as $blobSpec) {
+        if (!is_array($blobSpec) || !isset($blobSpec["bytes"]) || !is_string($blobSpec["bytes"])) {
+          continue;
+        }
+        $mimeType = (string) ($blobSpec["mimeType"] ?? "image/jpeg");
+        $response = $this->transport->send(
+          "POST",
+          $pdsOrigin . "/xrpc/com.atproto.repo.uploadBlob",
+          array_merge($headers, ["Content-Type" => $mimeType, "Accept" => "application/json"]),
+          $blobSpec["bytes"],
+          $allowedDomains,
+          $this->name(),
+        );
+        $decoded = json_decode((string) $response->getBody(), true);
+        if (is_array($decoded) && isset($decoded["blob"]) && is_array($decoded["blob"])) {
+          $uploadedImages[] = [
+            "alt" => (string) ($blobSpec["alt"] ?? ""),
+            "image" => $decoded["blob"],
+          ];
+        }
+      }
+
+      if ($uploadedImages !== []) {
+        return [
+          '$type' => "app.bsky.embed.images",
+          "images" => $uploadedImages,
+        ];
+      }
+    }
+
+    if ($payload->linkUrl !== null && trim($payload->linkUrl) !== "") {
+      return [
+        '$type' => "app.bsky.embed.external",
+        "external" => [
+          "uri" => trim($payload->linkUrl),
+          "title" => (string) ($payload->title ?? trim($payload->linkUrl)),
+          "description" => (string) ($payload->extraOptions["linkDescription"] ?? ""),
+        ],
+      ];
+    }
+
+    return null;
+  }
+
+  private function resolvePdsOrigin(SocialToken $token): string
+  {
+    $pds = isset($token->meta["pds"]) && is_string($token->meta["pds"]) && trim($token->meta["pds"]) !== ""
+      ? trim($token->meta["pds"])
+      : self::DEFAULT_PDS_ORIGIN;
+
+    return rtrim($pds, "/");
   }
 
   /**
