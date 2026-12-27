@@ -46,7 +46,7 @@ use Throwable;
  */
 final class SocialClient
 {
-  public const VERSION = "0.1.0-dev";
+  public const VERSION = "0.1.0";
 
   /** @var array<string, SocialProviderInterface> */
   private array $providers = [];
