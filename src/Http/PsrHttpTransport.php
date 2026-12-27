@@ -31,7 +31,7 @@ final class PsrHttpTransport
     private readonly StreamFactoryInterface $streamFactory,
     ?UrlGuardInterface $urlGuard = null,
     private readonly ?LoggerInterface $logger = null,
-    private readonly string $userAgent = "eber110-social-kit/0.2 (+https://github.com/eber110/social-kit)",
+    private readonly string $userAgent = "eber110-social-kit/1.0 (+https://github.com/eber110/social-kit)",
   ) {
     $this->urlGuard = $urlGuard ?? new DefaultUrlGuard();
   }
