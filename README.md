@@ -55,7 +55,7 @@ $social->registerProvider($provider);
 ## Hoja de ruta
 
 - [x] **Fase 0:** Base del paquete Composer PSR, pruebas PHPUnit y CI en GitHub Actions.
-- [ ] **Fase 1 (Núcleo PSR):** Contratos, DTOs inmutables (`SocialProfile`, `SocialPost`, `OEmbedResult`, `PublishPayload`, `PublishResult`), PKCE/state, caché *stale-on-error*, `UrlGuard` anti-SSRF y `CostGuard`.
+- [x] **Fase 1 (Núcleo PSR):** Contratos, DTOs inmutables (`SocialProfile`, `SocialPost`, `OEmbedResult`, `PublishPayload`, `PublishResult`), PKCE/state, caché *stale-on-error*, `UrlGuard` anti-SSRF, `CostGuard`, `ContentValidator` y fachada `SocialClient`.
 - [ ] **Bloque 1 (`v0.1.0` — Enfoque Público sin App Review):** YouTube (RSS + API Key), Bluesky, Mastodon, RSS/Atom universal (Medium, Substack, WordPress, Dev.to, Hashnode), oEmbed oficial (Instagram, TikTok, YouTube, X, Bluesky, Vimeo), GitHub, Twitch y `aggregateFeed()`.
 - [ ] **Bloque 2A (`v0.2.0` — OAuth, Publicador y Planificador):** Instagram (Instagram Login), Threads, Facebook Pages, YouTube uploads, Bluesky, Mastodon, LinkedIn, Telegram, Discord y `PublishPlanner`.
 - [ ] **Bloque 2B (`v1.0.0` — Redes Comerciales Extendidas):** Pinterest v5, TikTok (Inbox Draft + Direct Post), X API v2 (Pay-Per-Use con `CostGuard`), Tumblr, Reddit, Dribbble, Vimeo y puente opcional a agregadores.
