@@ -1,0 +1,73 @@
+{
+  "name": "eber110/social-kit",
+  "description": "Librería PHP 8.1+ agnóstica de framework y compatible con estándares PSR para integrar feeds, perfiles, oEmbed, OAuth 2.0, publicación y planificación en redes sociales.",
+  "type": "library",
+  "license": "MIT",
+  "keywords": [
+    "social",
+    "social-media",
+    "api",
+    "psr-18",
+    "psr-16",
+    "psr-3",
+    "psr-20",
+    "oauth2",
+    "instagram",
+    "threads",
+    "youtube",
+    "bluesky",
+    "mastodon",
+    "rss",
+    "oembed",
+    "scheduler"
+  ],
+  "homepage": "https://github.com/eber110/social-kit",
+  "authors": [
+    {
+      "name": "Eber Sánchez Cornejo",
+      "email": "contacto@ebersanchez.cl",
+      "homepage": "https://github.com/eber110"
+    }
+  ],
+  "support": {
+    "issues": "https://github.com/eber110/social-kit/issues",
+    "source": "https://github.com/eber110/social-kit"
+  },
+  "require": {
+    "php": ">=8.1",
+    "ext-json": "*",
+    "ext-libxml": "*",
+    "psr/clock": "^1.0",
+    "psr/http-client": "^1.0",
+    "psr/http-factory": "^1.0 || ^1.1",
+    "psr/http-message": "^1.1 || ^2.0",
+    "psr/log": "^2.0 || ^3.0",
+    "psr/simple-cache": "^2.0 || ^3.0"
+  },
+  "require-dev": {
+    "nyholm/psr7": "^1.8",
+    "phpunit/phpunit": "^10.5 || ^11.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "Eber110\\SocialKit\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Eber110\\SocialKit\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit",
+    "check": [
+      "@composer validate --strict",
+      "@test"
+    ]
+  },
+  "config": {
+    "sort-packages": true
+  },
+  "minimum-stability": "stable",
+  "prefer-stable": true
+}
