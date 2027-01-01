@@ -24,7 +24,7 @@ Diseñada para cubrir dos enfoques desde un mismo núcleo:
 | **PSR-3** | `Psr\Log\LoggerInterface` | Registro estructurado sin exponer tokens ni secretos |
 | **PSR-20** | `Psr\Clock\ClockInterface` | Control determinista de expiración de tokens y programación |
 
-## Matriz completa de proveedores (`v1.0.0`)
+## Matriz completa de proveedores (`v1.1.0`)
 
 ### Enfoque Público sin App Review
 | Proveedor | Clase | Perfil / Feed | Publicación | Notas clave |
@@ -40,7 +40,7 @@ Diseñada para cubrir dos enfoques desde un mismo núcleo:
 ### Redes Principales, OAuth 2.0, Publicación y Comunidades
 | Proveedor | Clase | Perfil / Feed | Publicación | Notas clave |
 |---|---|---|---|---|
-| **Instagram** | `InstagramProvider` | OAuth (Instagram Login) | Sí (2 pasos Container → Poll → Publish; Reels/Carrusel) | Business/Creator sin exigir Facebook Page |
+| **Instagram** | `InstagramProvider` | OAuth (Unified Login `graph.facebook.com` + `config_id` / SUAT o Instagram Login legado) | Sí (2 pasos Container → Poll → Publish; Reels/Carrusel/Stories) | Business/Creator sin exigir Facebook Page |
 | **Threads** | `ThreadsProvider` | OAuth + Insights | Sí (texto ≤500 chars, imagen, video, carrusel en 2 pasos) | Token long-lived 60d automático |
 | **Facebook Pages** | `FacebookPageProvider` | OAuth (`listManagedPages`) | Sí (Pages only: feed, foto, video, programación nativa) | Rechaza perfiles personales y Facebook Groups |
 | **LinkedIn** | `LinkedInProvider` | OIDC + Org Posts | Sí (`/rest/posts` self-serve `w_member_social`) | Feed personal cerrado por política de LinkedIn |

@@ -384,4 +384,115 @@ final class PublishingProvidersTest extends TestCase
     $dcProfile = $discord->getProfile("guild_1", $botToken);
     self::assertSame(940, $dcProfile->followersCount);
   }
+
+  public function testInstagramUnifiedLoginOAuthSuatPerfilFeedCarruselStoriesYNoRefresh(): void
+  {
+    [$http, $transport] = $this->buildTransport();
+    $provider = new InstagramProvider(
+      transport: $transport,
+      appId: "1149435164588354",
+      appSecret: "meta_secret_test",
+      configId: "9988776655",
+    );
+
+    self::assertTrue($provider->isUnifiedLogin());
+
+    // 1. URL OAuth usa facebook.com/v27.0/dialog/oauth + config_id (sin scope dinámico)
+    $authUrl = $provider->getAuthorizationUrl(
+      redirectUri: "https://clikhub.app/oauth/instagram/callback",
+      state: "st_unified",
+      scopes: ["instagram_basic"],
+      codeChallenge: "chal_unified",
+    );
+    self::assertStringStartsWith("https://www.facebook.com/v27.0/dialog/oauth?", $authUrl);
+    self::assertStringContainsString("client_id=1149435164588354", $authUrl);
+    self::assertStringContainsString("config_id=9988776655", $authUrl);
+    self::assertStringContainsString("code_challenge=chal_unified", $authUrl);
+    self::assertStringNotContainsString("scope=", $authUrl);
+
+    // 2. Intercambio code -> SUAT sin caducidad + descubrimiento /me/assigned_instagram_accounts
+    $http->push($this->jsonResponse(["access_token" => "suat_tok_123", "token_type" => "bearer"]));
+    $http->push($this->jsonResponse([
+      "data" => [
+        ["id" => "1784149999", "username" => "clikhub_oficial"],
+      ],
+    ]));
+
+    $token = $provider->exchangeAuthorizationCode("code_uni", "https://clikhub.app/oauth/instagram/callback");
+    self::assertSame("suat_tok_123", $token->accessToken);
+    self::assertNull($token->expiresAt);
+    self::assertSame("1784149999", $token->externalAccountId);
+    self::assertSame("clikhub_oficial", $token->accountHandle);
+    self::assertSame("unified", $token->meta["auth_mode"] ?? null);
+    self::assertStringContainsString("graph.facebook.com/v27.0/oauth/access_token", (string) $http->requests()[0]->getUri());
+    self::assertStringContainsString("graph.facebook.com/v27.0/me/assigned_instagram_accounts", (string) $http->requests()[1]->getUri());
+
+    // 3. refreshToken sobre SUAT sin expiración devuelve el token intacto sin llamar a la red
+    $countBeforeRefresh = count($http->requests());
+    $sameToken = $provider->refreshToken($token);
+    self::assertSame("suat_tok_123", $sameToken->accessToken);
+    self::assertCount($countBeforeRefresh, $http->requests());
+
+    // 4. Perfil usa /{ig-user-id} en graph.facebook.com (nunca /me)
+    $http->push($this->jsonResponse([
+      "id" => "1784149999",
+      "username" => "clikhub_oficial",
+      "name" => "Clikhub",
+      "biography" => "Perfiles y enlaces",
+      "followers_count" => 12400,
+      "follows_count" => 180,
+      "media_count" => 54,
+      "profile_picture_url" => "https://scontent.cdninstagram.com/avatar.jpg",
+    ]));
+    $profile = $provider->getProfile("me", $token);
+    self::assertSame(12400, $profile->followersCount);
+    self::assertStringContainsString("graph.facebook.com/v27.0/1784149999", (string) $http->requests()[2]->getUri());
+
+    // 5. Feed con álbum carrusel (children) + Stories activas 24h
+    $http->push($this->jsonResponse([
+      "data" => [
+        [
+          "id" => "m_carousel",
+          "caption" => "Carrusel",
+          "media_type" => "CAROUSEL_ALBUM",
+          "permalink" => "https://www.instagram.com/p/abc/",
+          "timestamp" => "2027-01-01T12:00:00+0000",
+          "like_count" => 42,
+          "children" => [
+            "data" => [
+              ["id" => "c1", "media_type" => "IMAGE", "media_url" => "https://scontent.cdninstagram.com/1.jpg"],
+              ["id" => "c2", "media_type" => "VIDEO", "media_url" => "https://scontent.cdninstagram.com/2.mp4", "thumbnail_url" => "https://scontent.cdninstagram.com/2.jpg"],
+            ],
+          ],
+        ],
+      ],
+    ]));
+    $feed = $provider->getFeed("me", 9, $token);
+    self::assertCount(1, $feed);
+    self::assertCount(2, $feed[0]->media);
+    self::assertSame("video", $feed[0]->media[1]->type);
+    self::assertStringContainsString("graph.facebook.com/v27.0/1784149999/media", (string) $http->requests()[3]->getUri());
+
+    $http->push($this->jsonResponse([
+      "data" => [
+        [
+          "id" => "st_1",
+          "media_type" => "IMAGE",
+          "media_url" => "https://scontent.cdninstagram.com/story.jpg",
+          "permalink" => "https://www.instagram.com/stories/clikhub_oficial/1/",
+          "timestamp" => "2027-01-01T13:00:00+0000",
+        ],
+      ],
+    ]));
+    $stories = $provider->getStories("me", $token);
+    self::assertCount(1, $stories);
+    self::assertSame("st_1", $stories[0]->id);
+    self::assertStringContainsString("graph.facebook.com/v27.0/1784149999/stories", (string) $http->requests()[4]->getUri());
+
+    // 6. Error claro si Meta no asigna ninguna cuenta profesional
+    $http->push($this->jsonResponse(["access_token" => "suat_empty"]));
+    $http->push($this->jsonResponse(["data" => []]));
+    $this->expectException(\Eber110\SocialKit\Exceptions\SocialAuthException::class);
+    $provider->exchangeAuthorizationCode("code_empty", "https://clikhub.app/oauth/instagram/callback");
+  }
 }
